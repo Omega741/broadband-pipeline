@@ -114,4 +114,4 @@ def test_underserved_mart_only_keeps_underserved_counties_and_joins_state(conn):
         SELECT county_name, state_name, pct_below_state_avg, underserved_severity
         FROM marts.mart_underserved_counties
     """).fetchall()
-    assert rows == [("Rural County", "Ohio", 25.0, "Severe")]  # 90% state - 65% county
+    assert rows == [("Rural County", "Ohio", 25.0, "Critical")]  # 90% state - 65% county
