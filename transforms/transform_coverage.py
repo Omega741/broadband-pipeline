@@ -1,0 +1,258 @@
+"""
+transform_coverage.py
+---------------------
+Coverage layer for the broadband globe: FCC broadband availability +
+address points, joined on the H3 hexagon grid (resolution 8, ~0.7 km²).
+
+  raw     (tables)  fcc_served_unserved, fcc_coverage, addresses
+  staging (views)   stg_fcc_locations, stg_fcc_coverage, stg_addresses
+  marts   (tables)  mart_hex_coverage   one row per hex: locations, gaps,
+                                        Spectrum / Cox counts and speeds,
+                                        expansion-target flag
+                    mart_address_status one row per address with its hex's
+                                        coverage status
+
+"Gap" = no wired 100/20 Mbps service (the FCC's served threshold), which
+covers both unserved (<25/3) and underserved (25/3 to 100/20) locations.
+
+An "expansion target" is a hex with gap locations that touches (or is) a
+hex where Spectrum or Cox already serves locations.
+
+Exports to data/output/globe/ for the globe app.
+
+Author: Joey | Broadband Pipeline Portfolio Project
+"""
+
+import argparse
+import os
+
+import duckdb
+from loguru import logger
+
+BASE_DIR = os.path.join(os.path.dirname(__file__), "..")
+DB_PATH = os.path.join(BASE_DIR, "broadband.db")
+FCC_DIR = os.path.join(BASE_DIR, "data", "raw", "fcc")
+ADDRESS_DIR = os.path.join(BASE_DIR, "data", "raw", "overture")
+OUTPUT_DIR = os.path.join(BASE_DIR, "data", "output", "globe")
+
+H3_RES = 8
+PROVIDER_FILES = {"charter": "Spectrum", "cox": "Cox"}   # coverage_<key>.csv -> display name
+
+# FCC BDC technology codes
+TECHNOLOGY_SQL = """
+    CASE technology
+        WHEN '10' THEN 'Copper'           WHEN '40' THEN 'Cable'
+        WHEN '50' THEN 'Fiber'            WHEN '60' THEN 'GSO Satellite'
+        WHEN '61' THEN 'NGSO Satellite'   WHEN '70' THEN 'Unlicensed Fixed Wireless'
+        WHEN '71' THEN 'Licensed Fixed Wireless'
+        WHEN '72' THEN 'LBR Fixed Wireless'
+        ELSE 'Other'
+    END
+"""
+
+STAGING_MODELS = {
+
+    "stg_fcc_locations": """
+        CREATE OR REPLACE VIEW staging.stg_fcc_locations AS
+        SELECT
+            location_id,
+            block_geoid,
+            h3_res8_id                          AS h3,
+            any_dl100_ul20 = '1'                AS has_any_100_20,
+            wired_dl100_ul20 = '1'              AS has_wired_100_20
+        FROM raw.fcc_served_unserved
+    """,
+
+    "stg_fcc_coverage": f"""
+        CREATE OR REPLACE VIEW staging.stg_fcc_coverage AS
+        SELECT
+            location_id,
+            provider,
+            brand_name,
+            {TECHNOLOGY_SQL}                    AS technology,
+            CAST(max_advertised_download_speed AS INTEGER) AS max_down_mbps,
+            CAST(max_advertised_upload_speed AS INTEGER)   AS max_up_mbps,
+            business_residential_code,
+            block_geoid,
+            h3_res8_id                          AS h3
+        FROM raw.fcc_coverage
+    """,
+
+    "stg_addresses": f"""
+        CREATE OR REPLACE VIEW staging.stg_addresses AS
+        SELECT
+            address_id,
+            concat_ws(' ', number, street, unit) AS street_address,
+            city,
+            state_usps,
+            postcode,
+            lon,
+            lat,
+            h3_latlng_to_cell_string(lat, lon, {H3_RES}) AS h3,
+            source_dataset
+        FROM raw.addresses
+        WHERE lat IS NOT NULL AND lon IS NOT NULL
+    """,
+}
+
+MART_MODELS = {
+
+    "mart_hex_coverage": """
+        CREATE OR REPLACE TABLE marts.mart_hex_coverage AS
+        WITH locations AS (
+            SELECT
+                h3,
+                count(*)                                        AS fcc_locations,
+                count(*) FILTER (WHERE NOT has_wired_100_20)    AS gap_locations
+            FROM staging.stg_fcc_locations
+            GROUP BY h3
+        ),
+        providers AS (
+            SELECT
+                h3,
+                count(DISTINCT location_id) FILTER (WHERE provider = 'Spectrum') AS spectrum_locations,
+                max(max_down_mbps)          FILTER (WHERE provider = 'Spectrum') AS spectrum_max_down_mbps,
+                count(DISTINCT location_id) FILTER (WHERE provider = 'Cox')      AS cox_locations,
+                max(max_down_mbps)          FILTER (WHERE provider = 'Cox')      AS cox_max_down_mbps
+            FROM staging.stg_fcc_coverage
+            GROUP BY h3
+        ),
+        expansion AS (
+            -- gap hexes whose ring of neighbours (or themselves) has Spectrum/Cox service
+            SELECT DISTINCT l.h3
+            FROM locations l
+            CROSS JOIN LATERAL (SELECT unnest(h3_grid_disk(l.h3, 1)) AS neighbour) n
+            JOIN providers p ON p.h3 = n.neighbour
+            WHERE l.gap_locations > 0
+        )
+        SELECT
+            l.h3,
+            l.fcc_locations,
+            l.gap_locations,
+            CASE
+                WHEN l.gap_locations = 0               THEN 'served'
+                WHEN l.gap_locations = l.fcc_locations THEN 'gap'
+                ELSE 'partial'
+            END                                         AS gap_status,
+            coalesce(p.spectrum_locations, 0)           AS spectrum_locations,
+            p.spectrum_max_down_mbps,
+            coalesce(p.cox_locations, 0)                AS cox_locations,
+            p.cox_max_down_mbps,
+            e.h3 IS NOT NULL                            AS is_expansion_target,
+            h3_cell_to_lat(l.h3)                        AS center_lat,
+            h3_cell_to_lng(l.h3)                        AS center_lon,
+            h3_cell_to_boundary_wkt(l.h3)               AS boundary_wkt
+        FROM locations l
+        LEFT JOIN providers p ON p.h3 = l.h3
+        LEFT JOIN expansion e ON e.h3 = l.h3
+    """,
+
+    "mart_address_status": """
+        CREATE OR REPLACE TABLE marts.mart_address_status AS
+        SELECT
+            a.address_id,
+            a.street_address,
+            a.city,
+            a.state_usps,
+            a.postcode,
+            a.lon,
+            a.lat,
+            a.h3,
+            coalesce(h.gap_status, 'no_fcc_locations')  AS hex_gap_status,
+            coalesce(h.spectrum_locations, 0) > 0       AS hex_has_spectrum,
+            coalesce(h.cox_locations, 0) > 0            AS hex_has_cox,
+            coalesce(h.is_expansion_target, FALSE)      AS hex_is_expansion_target,
+            a.source_dataset
+        FROM staging.stg_addresses a
+        LEFT JOIN marts.mart_hex_coverage h ON h.h3 = a.h3
+    """,
+}
+
+
+def setup(conn: duckdb.DuckDBPyConnection):
+    """Load the H3 extension and create the schemas."""
+    conn.execute("INSTALL h3 FROM community; LOAD h3;")
+    for schema in ("raw", "staging", "marts"):
+        conn.execute(f"CREATE SCHEMA IF NOT EXISTS {schema}")
+
+
+def latest_subdir(path: str) -> str:
+    """Newest release folder (folder names are dates, so they sort)."""
+    subdirs = sorted(d for d in os.listdir(path) if os.path.isdir(os.path.join(path, d)))
+    if not subdirs:
+        raise FileNotFoundError(f"No release folders in {path}; run the ingestion scripts first")
+    return os.path.join(path, subdirs[-1])
+
+
+def load_raw(conn: duckdb.DuckDBPyConnection, state_fips: str, usps: str):
+    """Load the latest FCC and Overture files for one state into the raw schema."""
+    fcc = os.path.join(latest_subdir(FCC_DIR), state_fips)
+    addresses = os.path.join(latest_subdir(ADDRESS_DIR), f"addresses_{usps.lower()}.parquet")
+
+    conn.execute(f"""
+        CREATE OR REPLACE TABLE raw.fcc_served_unserved AS
+        SELECT * FROM read_csv('{fcc}/served_unserved.csv', all_varchar = true)
+    """)
+    coverage = " UNION ALL ".join(
+        f"SELECT *, '{name}' AS provider FROM read_csv('{fcc}/coverage_{key}.csv', all_varchar = true)"
+        for key, name in PROVIDER_FILES.items()
+        if os.path.exists(os.path.join(fcc, f"coverage_{key}.csv"))
+    )
+    conn.execute(f"CREATE OR REPLACE TABLE raw.fcc_coverage AS {coverage}")
+    conn.execute(f"CREATE OR REPLACE TABLE raw.addresses AS SELECT * FROM '{addresses}'")
+    for table in ("fcc_served_unserved", "fcc_coverage", "addresses"):
+        n = conn.execute(f"SELECT count(*) FROM raw.{table}").fetchone()[0]
+        logger.success(f"raw.{table}: {n:,} rows")
+
+
+def run_models(conn: duckdb.DuckDBPyConnection):
+    for name, sql in {**STAGING_MODELS, **MART_MODELS}.items():
+        conn.execute(sql)
+        logger.success(f"{name} OK")
+
+
+def export_for_globe(conn: duckdb.DuckDBPyConnection):
+    """Write the marts as Parquet for the globe app."""
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    for table in ("mart_hex_coverage", "mart_address_status"):
+        path = os.path.join(OUTPUT_DIR, f"{table}.parquet")
+        conn.execute(f"COPY marts.{table} TO '{path}' (FORMAT parquet)")
+        logger.success(f"Exported -> data/output/globe/{table}.parquet")
+
+
+def summary(conn: duckdb.DuckDBPyConnection):
+    df = conn.execute("""
+        SELECT
+            count(*)                                        AS hexes,
+            sum(fcc_locations)                              AS fcc_locations,
+            sum(gap_locations)                              AS gap_locations,
+            count(*) FILTER (WHERE spectrum_locations > 0)  AS spectrum_hexes,
+            count(*) FILTER (WHERE cox_locations > 0)       AS cox_hexes,
+            count(*) FILTER (WHERE is_expansion_target)     AS expansion_hexes,
+            sum(gap_locations) FILTER (WHERE is_expansion_target) AS expansion_gap_locations
+        FROM marts.mart_hex_coverage
+    """).fetchdf()
+    logger.success(f"\nHex coverage summary:\n{df.to_string(index=False)}")
+    df = conn.execute("""
+        SELECT hex_gap_status, count(*) AS addresses
+        FROM marts.mart_address_status GROUP BY 1 ORDER BY 2 DESC
+    """).fetchdf()
+    logger.success(f"\nAddresses by hex status:\n{df.to_string(index=False)}")
+
+
+def run_coverage_transforms(state_fips: str = "31", usps: str = "NE"):
+    conn = duckdb.connect(DB_PATH)
+    setup(conn)
+    load_raw(conn, state_fips, usps)
+    run_models(conn)
+    export_for_globe(conn)
+    summary(conn)
+    conn.close()
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--state", default="31", help="state FIPS code")
+    parser.add_argument("--usps", default="NE", help="state postal code")
+    args = parser.parse_args()
+    run_coverage_transforms(args.state, args.usps)
