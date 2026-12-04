@@ -24,6 +24,7 @@ Author: Joey | Broadband Pipeline Portfolio Project
 """
 
 import argparse
+import json
 import os
 
 import duckdb
@@ -287,6 +288,65 @@ def export_globe_layers(conn: duckdb.DuckDBPyConnection):
         logger.success(f"Exported {len(rows):,} features -> data/output/globe/{name}.geojsonl")
 
 
+# Address points are far too many to draw at once (Nebraska alone has 862k),
+# so they are split into tiles: one file per H3 resolution-6 cell (~36 km²).
+# The globe loads only the tiles around the camera when zoomed in close.
+ADDRESS_TILE_RES = 6
+ADDRESS_STATUS_STYLE = {
+    # hex_gap_status -> (marker colour, label)
+    "served":           ("#3ddc84", "Area served: wired 100/20 Mbps available"),
+    "partial":          ("#ffb020", "Area partly served: some locations lack wired 100/20"),
+    "gap":              ("#ff3b3b", "Area unserved: no wired 100/20 Mbps"),
+    "no_fcc_locations": ("#9aa4b2", "No FCC broadband locations in this area"),
+}
+
+
+def export_address_tiles(conn: duckdb.DuckDBPyConnection):
+    """Write address points as per-cell GeoJSON Lines tiles plus an index of the tiles."""
+    tile_dir = os.path.join(OUTPUT_DIR, "addresses")
+    os.makedirs(tile_dir, exist_ok=True)
+    for old in os.listdir(tile_dir):
+        os.remove(os.path.join(tile_dir, old))
+    colours = " ".join(f"WHEN '{k}' THEN '{c}'" for k, (c, _) in ADDRESS_STATUS_STYLE.items())
+    labels = " ".join(f"WHEN '{k}' THEN '{l}'" for k, (_, l) in ADDRESS_STATUS_STYLE.items())
+    rows = conn.execute(f"""
+        SELECT
+            h3_cell_to_parent(h3, {ADDRESS_TILE_RES})       AS tile,
+            json_object(
+                'type', 'Feature',
+                'geometry', json_object('type', 'Point', 'coordinates', [round(lon, 6), round(lat, 6)]),
+                'properties', json_object(
+                    'name', concat_ws(', ', street_address, city),
+                    'status', CASE hex_gap_status {labels} END,
+                    'spectrum_in_area', hex_has_spectrum,
+                    'cox_in_area', hex_has_cox,
+                    'expansion_target', hex_is_expansion_target,
+                    'marker-color', CASE hex_gap_status {colours} END,
+                    'marker-size', 'small'
+                )
+            )                                               AS feature
+        FROM marts.mart_address_status
+        ORDER BY tile
+    """).fetchall()
+    index, current, lines = {}, None, []
+
+    def flush():
+        if current is not None:
+            with open(os.path.join(tile_dir, f"{current}.geojsonl"), "w", encoding="utf-8") as fh:
+                fh.writelines(lines)
+            index[current] = len(lines)
+
+    for tile, feature in rows:
+        if tile != current:
+            flush()
+            current, lines = tile, []
+        lines.append(f"{feature}\n")
+    flush()
+    with open(os.path.join(tile_dir, "index.json"), "w", encoding="utf-8") as fh:
+        json.dump({"resolution": ADDRESS_TILE_RES, "tiles": index}, fh)
+    logger.success(f"Exported {len(rows):,} addresses in {len(index):,} tiles -> data/output/globe/addresses/")
+
+
 def summary(conn: duckdb.DuckDBPyConnection):
     df = conn.execute("""
         SELECT
@@ -314,6 +374,7 @@ def run_coverage_transforms(state_fips: str = "31", usps: str = "NE"):
     run_models(conn)
     export_for_globe(conn)
     export_globe_layers(conn)
+    export_address_tiles(conn)
     summary(conn)
     conn.close()
 
