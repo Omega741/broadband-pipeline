@@ -220,6 +220,73 @@ def export_for_globe(conn: duckdb.DuckDBPyConnection):
         logger.success(f"Exported -> data/output/globe/{table}.parquet")
 
 
+# Globe layers: one GeoJSON Lines file per on/off layer in Broadband Atlas.
+# Styling uses simplestyle properties (fill, fill-opacity, stroke), which the
+# globe's GeoJSON layer reads per feature.
+GLOBE_LAYERS = {
+    "atlas_gaps": {
+        "where": "gap_locations > 0",
+        "name": "'Broadband gap: ' || gap_locations || ' of ' || fcc_locations || ' locations lack wired 100/20 Mbps'",
+        "fill": "'#ff3b3b'",
+        # darker red where a bigger share of the hex lacks service
+        "fill_opacity": "round(0.2 + 0.55 * gap_locations / fcc_locations, 2)",
+        "stroke": "'#ff3b3b'",
+    },
+    "atlas_spectrum": {
+        "where": "spectrum_locations > 0",
+        "name": "'Spectrum: ' || spectrum_locations || ' locations, up to ' || spectrum_max_down_mbps || ' Mbps'",
+        "fill": "'#2f8cff'",
+        "fill_opacity": "0.45",
+        "stroke": "'#2f8cff'",
+    },
+    "atlas_cox": {
+        "where": "cox_locations > 0",
+        "name": "'Cox: ' || cox_locations || ' locations, up to ' || cox_max_down_mbps || ' Mbps'",
+        "fill": "'#ff9f1a'",
+        "fill_opacity": "0.45",
+        "stroke": "'#ff9f1a'",
+    },
+    "atlas_expansion": {
+        "where": "is_expansion_target",
+        "name": "'Expansion target: ' || gap_locations || ' locations without wired 100/20, next to Spectrum/Cox'",
+        "fill": "'#ffe14d'",
+        "fill_opacity": "0.55",
+        "stroke": "'#ffe14d'",
+    },
+}
+
+
+def export_globe_layers(conn: duckdb.DuckDBPyConnection):
+    """Write one GeoJSON Lines file per globe layer (hex polygons, styled)."""
+    conn.execute("INSTALL spatial; LOAD spatial;")
+    os.makedirs(OUTPUT_DIR, exist_ok=True)
+    for name, spec in GLOBE_LAYERS.items():
+        rows = conn.execute(f"""
+            SELECT json_object(
+                'type', 'Feature',
+                'geometry', ST_AsGeoJSON(ST_GeomFromText(boundary_wkt))::JSON,
+                'properties', json_object(
+                    'name', {spec['name']},
+                    'h3', h3,
+                    'fcc_locations', fcc_locations,
+                    'gap_locations', gap_locations,
+                    'spectrum_locations', spectrum_locations,
+                    'cox_locations', cox_locations,
+                    'fill', {spec['fill']},
+                    'fill-opacity', {spec['fill_opacity']},
+                    'stroke', {spec['stroke']},
+                    'stroke-width', 1
+                )
+            )
+            FROM marts.mart_hex_coverage
+            WHERE {spec['where']}
+        """).fetchall()
+        path = os.path.join(OUTPUT_DIR, f"{name}.geojsonl")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.writelines(f"{r[0]}\n" for r in rows)
+        logger.success(f"Exported {len(rows):,} features -> data/output/globe/{name}.geojsonl")
+
+
 def summary(conn: duckdb.DuckDBPyConnection):
     df = conn.execute("""
         SELECT
@@ -246,6 +313,7 @@ def run_coverage_transforms(state_fips: str = "31", usps: str = "NE"):
     load_raw(conn, state_fips, usps)
     run_models(conn)
     export_for_globe(conn)
+    export_globe_layers(conn)
     summary(conn)
     conn.close()
 
