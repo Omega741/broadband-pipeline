@@ -30,3 +30,8 @@ Thumbs.db
 # IDE
 .vscode/
 .idea/
+# pytest
+.pytest_cache/
+
+# Local notes
+CLAUDE.md

@@ -1,5 +1,7 @@
 # Broadband Access ETL Pipeline
 
+[![tests](https://github.com/Omega741/broadband-pipeline/actions/workflows/tests.yml/badge.svg)](https://github.com/Omega741/broadband-pipeline/actions/workflows/tests.yml)
+
 A fully local, end-to-end data engineering pipeline built on free open-source tools.
 Ingests US broadband and internet access data from the Census Bureau ACS and FCC open
 data, transforms it through a layered SQL architecture in DuckDB, and surfaces
@@ -129,3 +131,19 @@ broadband-pipeline/
 ## Author
 
 Joey | Data Engineering Portfolio Project
+
+---
+
+## Testing
+
+Unit tests live in `tests/` and run with pytest. They load a few fake rows into an
+in-memory DuckDB database and run the real staging and mart SQL against them, so
+they need no network access and no `broadband.db` file.
+
+```bash
+pip install pytest
+pytest -v
+```
+
+GitHub Actions (`.github/workflows/tests.yml`) runs the same tests on every push
+and pull request.
