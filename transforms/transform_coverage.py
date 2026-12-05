@@ -84,6 +84,8 @@ STAGING_MODELS = {
         SELECT
             address_id,
             concat_ws(' ', number, street, unit) AS street_address,
+            concat_ws(' ', number, street)      AS building_address,
+            nullif(trim(unit), '')              AS unit,
             city,
             state_usps,
             postcode,
@@ -153,6 +155,8 @@ MART_MODELS = {
         SELECT
             a.address_id,
             a.street_address,
+            a.building_address,
+            a.unit,
             a.city,
             a.state_usps,
             a.postcode,
@@ -228,33 +232,36 @@ GLOBE_LAYERS = {
     "atlas_gaps": {
         "where": "gap_locations > 0",
         "name": "'Broadband gap: ' || gap_locations || ' of ' || fcc_locations || ' locations lack wired 100/20 Mbps'",
-        "fill": "'#ff3b3b'",
-        # darker red where a bigger share of the hex lacks service
-        "fill_opacity": "round(0.2 + 0.55 * gap_locations / fcc_locations, 2)",
-        "stroke": "'#ff3b3b'",
+        "fill": "'#ff8a8a'",
+        # light, see-through tints; a little stronger where more of the hex lacks service
+        "fill_opacity": "round(0.18 + 0.27 * gap_locations / fcc_locations, 2)",
+        "stroke": "'#ffb3b3'",
     },
     "atlas_spectrum": {
         "where": "spectrum_locations > 0",
         "name": "'Spectrum: ' || spectrum_locations || ' locations, up to ' || spectrum_max_down_mbps || ' Mbps'",
-        "fill": "'#2f8cff'",
-        "fill_opacity": "0.45",
-        "stroke": "'#2f8cff'",
+        "fill": "'#8cc4ff'",
+        "fill_opacity": "0.32",
+        "stroke": "'#b3d8ff'",
     },
     "atlas_cox": {
+        # purple, so it doesn't read as the amber "partly served" address dots
         "where": "cox_locations > 0",
         "name": "'Cox: ' || cox_locations || ' locations, up to ' || cox_max_down_mbps || ' Mbps'",
-        "fill": "'#ff9f1a'",
-        "fill_opacity": "0.45",
-        "stroke": "'#ff9f1a'",
+        "fill": "'#c8a2ff'",
+        "fill_opacity": "0.32",
+        "stroke": "'#dcc6ff'",
     },
     "atlas_expansion": {
         "where": "is_expansion_target",
         "name": "'Expansion target: ' || gap_locations || ' locations without wired 100/20, next to Spectrum/Cox'",
-        "fill": "'#ffe14d'",
-        "fill_opacity": "0.55",
-        "stroke": "'#ffe14d'",
+        "fill": "'#fff08a'",
+        "fill_opacity": "0.38",
+        "stroke": "'#fff6b8'",
     },
 }
+# Hex outlines: thin and half see-through, so the map shows through.
+GLOBE_STROKE_OPACITY = 0.7
 
 
 def export_globe_layers(conn: duckdb.DuckDBPyConnection):
@@ -276,6 +283,7 @@ def export_globe_layers(conn: duckdb.DuckDBPyConnection):
                     'fill', {spec['fill']},
                     'fill-opacity', {spec['fill_opacity']},
                     'stroke', {spec['stroke']},
+                    'stroke-opacity', {GLOBE_STROKE_OPACITY},
                     'stroke-width', 1
                 )
             )
@@ -289,9 +297,10 @@ def export_globe_layers(conn: duckdb.DuckDBPyConnection):
 
 
 # Address points are far too many to draw at once (Nebraska alone has 862k),
-# so they are split into tiles: one file per H3 resolution-6 cell (~36 km²).
-# The globe loads only the tiles around the camera when zoomed in close.
-ADDRESS_TILE_RES = 6
+# so they are split into tiles: one file per H3 resolution-7 cell (~5 km²,
+# a dense city tile holds a few thousand). The globe loads only the tiles
+# around the camera when zoomed in close.
+ADDRESS_TILE_RES = 7
 ADDRESS_STATUS_STYLE = {
     # hex_gap_status -> (marker colour, label)
     "served":           ("#3ddc84", "Area served: wired 100/20 Mbps available"),
@@ -309,23 +318,58 @@ def export_address_tiles(conn: duckdb.DuckDBPyConnection):
         os.remove(os.path.join(tile_dir, old))
     colours = " ".join(f"WHEN '{k}' THEN '{c}'" for k, (c, _) in ADDRESS_STATUS_STYLE.items())
     labels = " ".join(f"WHEN '{k}' THEN '{l}'" for k, (_, l) in ADDRESS_STATUS_STYLE.items())
+    # Units of one building (apartments, suites) share a point, so their dots
+    # would sit exactly on top of each other. One feature per building and
+    # spot instead, listing every unit; multi-unit buildings get a bigger dot.
     rows = conn.execute(f"""
+        WITH buildings AS (
+            SELECT
+                h3_cell_to_parent(h3, {ADDRESS_TILE_RES})   AS tile,
+                round(lon, 6)                               AS lon,
+                round(lat, 6)                               AS lat,
+                building_address,
+                city,
+                any_value(postcode)                         AS postcode,
+                any_value(hex_gap_status)                   AS hex_gap_status,
+                bool_or(hex_has_spectrum)                   AS hex_has_spectrum,
+                bool_or(hex_has_cox)                        AS hex_has_cox,
+                bool_or(hex_is_expansion_target)            AS hex_is_expansion_target,
+                count(*)                                    AS addresses,
+                count(DISTINCT unit)                        AS units,
+                string_agg(unit, ', ' ORDER BY length(unit), unit) AS unit_list  -- natural order: 2 before 10
+            FROM marts.mart_address_status
+            GROUP BY tile, round(lon, 6), round(lat, 6), building_address, city
+        )
         SELECT
-            h3_cell_to_parent(h3, {ADDRESS_TILE_RES})       AS tile,
+            tile,
             json_object(
                 'type', 'Feature',
-                'geometry', json_object('type', 'Point', 'coordinates', [round(lon, 6), round(lat, 6)]),
+                'geometry', json_object('type', 'Point', 'coordinates', [lon, lat]),
                 'properties', json_object(
-                    'name', concat_ws(', ', street_address, city),
+                    -- one unit: part of the address ("12 Main St APT 3, City");
+                    -- several: the building, with how many ("12 Main St, City (8 units)")
+                    'name', CASE WHEN units = 1
+                                 THEN concat_ws(', ', building_address || ' ' || unit_list, city)
+                                 ELSE concat_ws(', ', building_address, city)
+                                      || CASE WHEN units > 1 THEN ' (' || units || ' units)' ELSE '' END
+                            END,
+                    -- the card shows this as a paragraph: every unit, readable at a glance
+                    'description', CASE WHEN units > 0
+                                        THEN CASE WHEN units = 1 THEN 'Unit: ' ELSE 'Units (' || units || '): ' END || unit_list
+                                   END,
+                    'zip', postcode,
+                    'units', units,
+                    'unit_list', unit_list,
                     'status', CASE hex_gap_status {labels} END,
                     'spectrum_in_area', hex_has_spectrum,
                     'cox_in_area', hex_has_cox,
                     'expansion_target', hex_is_expansion_target,
                     'marker-color', CASE hex_gap_status {colours} END,
-                    'marker-size', 'small'
+                    'marker-size', CASE WHEN units > 1 THEN 'medium' ELSE 'small' END
                 )
-            )                                               AS feature
-        FROM marts.mart_address_status
+            )                                               AS feature,
+            addresses
+        FROM buildings
         ORDER BY tile
     """).fetchall()
     index, current, lines = {}, None, []
@@ -336,15 +380,20 @@ def export_address_tiles(conn: duckdb.DuckDBPyConnection):
                 fh.writelines(lines)
             index[current] = len(lines)
 
-    for tile, feature in rows:
+    total_addresses = 0
+    for tile, feature, addresses in rows:
         if tile != current:
             flush()
             current, lines = tile, []
         lines.append(f"{feature}\n")
+        total_addresses += addresses
     flush()
     with open(os.path.join(tile_dir, "index.json"), "w", encoding="utf-8") as fh:
         json.dump({"resolution": ADDRESS_TILE_RES, "tiles": index}, fh)
-    logger.success(f"Exported {len(rows):,} addresses in {len(index):,} tiles -> data/output/globe/addresses/")
+    logger.success(
+        f"Exported {total_addresses:,} addresses as {len(rows):,} buildings in {len(index):,} tiles"
+        " -> data/output/globe/addresses/"
+    )
 
 
 def summary(conn: duckdb.DuckDBPyConnection):

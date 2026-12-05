@@ -130,7 +130,9 @@ broadband-pipeline/
 
 ## Author
 
-Joey | Data Engineering Portfolio Project
+Joey · B.S. in Data Science (in progress) · Data Engineering Portfolio Project
+
+Companion project: [Broadband Atlas](https://github.com/Omega741/Broadband-Atlas), a 3D globe that maps this pipeline's output.
 
 ---
 
