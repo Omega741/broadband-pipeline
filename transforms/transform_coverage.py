@@ -432,6 +432,78 @@ def export_address_tiles(conn: duckdb.DuckDBPyConnection):
     )
 
 
+STATE_BOUNDARIES = os.path.join(BASE_DIR, "data", "raw", "census", "cb_2024_us_state_5m.zip")
+
+
+def export_state_layer(conn: duckdb.DuckDBPyConnection):
+    """
+    Write the state borders layer: one polygon per state (50 + DC + Puerto
+    Rico) with that state's broadband numbers, or a note that none are
+    loaded yet. Clicking a state in the globe fits it in view.
+    """
+    if not os.path.exists(STATE_BOUNDARIES):
+        logger.warning("No state boundaries; run ingestion/fetch_state_boundaries.py (skipping the borders layer)")
+        return
+    conn.execute("INSTALL spatial; LOAD spatial;")
+    shp = "/vsizip/" + STATE_BOUNDARIES.replace(os.sep, "/") + "/cb_2024_us_state_5m.shp"
+    rows = conn.execute(f"""
+        WITH fcc AS (
+            SELECT left(block_geoid, 2)                         AS fips,
+                   count(*)                                     AS fcc_locations,
+                   count(*) FILTER (WHERE NOT has_wired_100_20) AS gap_locations
+            FROM staging.stg_fcc_locations GROUP BY 1
+        ),
+        providers AS (
+            SELECT left(block_geoid, 2)                                         AS fips,
+                   count(DISTINCT location_id) FILTER (WHERE provider = 'Spectrum') AS spectrum_locations,
+                   count(DISTINCT location_id) FILTER (WHERE provider = 'Cox')      AS cox_locations
+            FROM staging.stg_fcc_coverage GROUP BY 1
+        ),
+        addresses AS (
+            SELECT state_usps AS usps, count(*) AS addresses
+            FROM staging.stg_addresses GROUP BY 1
+        )
+        SELECT json_object(
+            'type', 'Feature',
+            'geometry', ST_AsGeoJSON(s.geom)::JSON,
+            'properties', json_object(
+                'name', s.NAME,
+                'usps', s.STUSPS,
+                'fips', s.STATEFP,
+                'has_data', f.fips IS NOT NULL,
+                'description', CASE WHEN f.fips IS NULL
+                    THEN 'No broadband data loaded for this state yet.'
+                    ELSE format('{{:,}} of {{:,}} FCC locations ({{}}%) lack wired 100/20 Mbps.',
+                                f.gap_locations, f.fcc_locations,
+                                round(100.0 * f.gap_locations / f.fcc_locations, 1))
+                    END,
+                'fcc_locations', f.fcc_locations,
+                'gap_locations', f.gap_locations,
+                'spectrum_locations', coalesce(p.spectrum_locations, 0),
+                'cox_locations', coalesce(p.cox_locations, 0),
+                'addresses', a.addresses,
+                -- a faint tint (so the inside is clickable) and a clear border;
+                -- states with data get the accent colour
+                'fill', '#4fe3ff',
+                'fill-opacity', 0.04,
+                'stroke', CASE WHEN f.fips IS NULL THEN '#e6edf3' ELSE '#4fe3ff' END,
+                'stroke-opacity', CASE WHEN f.fips IS NULL THEN 0.45 ELSE 0.9 END,
+                'stroke-width', CASE WHEN f.fips IS NULL THEN 1 ELSE 2 END
+            )
+        )
+        FROM ST_Read('{shp}') s
+        LEFT JOIN fcc f       ON f.fips = s.STATEFP
+        LEFT JOIN providers p ON p.fips = s.STATEFP
+        LEFT JOIN addresses a ON a.usps = s.STUSPS
+        WHERE s.STATEFP <= '56' OR s.STATEFP = '72'
+        ORDER BY s.NAME
+    """).fetchall()
+    path = os.path.join(OUTPUT_DIR, "atlas_states.geojsonl")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.writelines(f"{r[0]}\n" for r in rows)
+    logger.success(f"Exported {len(rows)} state borders -> data/output/globe/atlas_states.geojsonl")
+
+
 def summary(conn: duckdb.DuckDBPyConnection):
     df = conn.execute("""
         SELECT
@@ -465,6 +537,7 @@ def run_coverage_transforms(states: list[str] | None = None, usps: list[str] | N
     export_for_globe(conn)
     export_globe_layers(conn)
     export_address_tiles(conn)
+    export_state_layer(conn)
     summary(conn)
     conn.close()
 
