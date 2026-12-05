@@ -432,6 +432,63 @@ def export_address_tiles(conn: duckdb.DuckDBPyConnection):
     )
 
 
+# The address search index is split by house number so a search fetches one
+# small file. Keep in step with the atlas (src/atlas/addressSearch.js).
+ADDRESS_SEARCH_SHARDS = 1024
+
+
+def export_address_search(conn: duckdb.DuckDBPyConnection):
+    """
+    Write the address search index: every addressed spot, grouped by house
+    number, in ADDRESS_SEARCH_SHARDS files (shard = the number's digits mod
+    the shard count). Each row: [street, city, zip, state, lon, lat, units].
+    """
+    out_dir = os.path.join(OUTPUT_DIR, "address-search")
+    os.makedirs(out_dir, exist_ok=True)
+    for old in os.listdir(out_dir):
+        os.remove(os.path.join(out_dir, old))
+    result = conn.execute(f"""
+        WITH spots AS (
+            SELECT
+                split_part(building_address, ' ', 1)               AS number,
+                substr(building_address, length(split_part(building_address, ' ', 1)) + 2) AS street,
+                city,
+                any_value(postcode)                                AS postcode,
+                any_value(state_usps)                              AS state,
+                round(lon, 6)                                      AS lon,
+                round(lat, 6)                                      AS lat,
+                coalesce(string_agg(DISTINCT unit, ','), '')       AS units
+            FROM marts.mart_address_status
+            WHERE regexp_matches(split_part(building_address, ' ', 1), '\\d')
+            GROUP BY building_address, city, round(lon, 6), round(lat, 6)
+        )
+        SELECT
+            CAST(right(regexp_extract(number, '(\\d+)', 1), 9) AS BIGINT) % {ADDRESS_SEARCH_SHARDS} AS shard,
+            number, street, city, postcode, state, lon, lat, units
+        FROM spots
+        WHERE street <> ''
+        ORDER BY shard, number
+    """)
+    current, rows, files, total = None, {}, 0, 0
+
+    def flush():
+        nonlocal files
+        if current is not None:
+            with open(os.path.join(out_dir, f"{current}.json"), "w", encoding="utf-8") as fh:
+                json.dump(rows, fh, separators=(",", ":"))
+            files += 1
+
+    while batch := result.fetchmany(50_000):
+        for shard, number, street, city, postcode, state, lon, lat, units in batch:
+            if shard != current:
+                flush()
+                current, rows = shard, {}
+            rows.setdefault(number.lower(), []).append([street, city, postcode, state, lon, lat, units])
+            total += 1
+    flush()
+    logger.success(f"Exported {total:,} addressed spots for search in {files:,} files -> data/output/globe/address-search/")
+
+
 STATE_BOUNDARIES = os.path.join(BASE_DIR, "data", "raw", "census", "cb_2024_us_state_5m.zip")
 
 
@@ -537,6 +594,7 @@ def run_coverage_transforms(states: list[str] | None = None, usps: list[str] | N
     export_for_globe(conn)
     export_globe_layers(conn)
     export_address_tiles(conn)
+    export_address_search(conn)
     export_state_layer(conn)
     summary(conn)
     conn.close()
