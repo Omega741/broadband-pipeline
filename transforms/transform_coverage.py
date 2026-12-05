@@ -189,22 +189,55 @@ def latest_subdir(path: str) -> str:
     return os.path.join(path, subdirs[-1])
 
 
-def load_raw(conn: duckdb.DuckDBPyConnection, state_fips: str, usps: str):
-    """Load the latest FCC and Overture files for one state into the raw schema."""
-    fcc = os.path.join(latest_subdir(FCC_DIR), state_fips)
-    addresses = os.path.join(latest_subdir(ADDRESS_DIR), f"addresses_{usps.lower()}.parquet")
+def state_folders(fcc_release: str, states: list[str] | None = None) -> list[str]:
+    """FCC state folders (named by FIPS code) to load: all downloaded, or the ones asked for."""
+    found = sorted(d for d in os.listdir(fcc_release)
+                   if os.path.isfile(os.path.join(fcc_release, d, "served_unserved.csv")))
+    if states:
+        missing = sorted(set(states) - set(found))
+        if missing:
+            raise FileNotFoundError(f"No FCC data for state(s) {missing}; run ingestion/fetch_fcc_bdc.py --state <fips>")
+        found = [d for d in found if d in states]
+    if not found:
+        raise FileNotFoundError(f"No FCC state folders in {fcc_release}; run the ingestion scripts first")
+    return [os.path.join(fcc_release, d) for d in found]
+
+
+def sql_list(paths: list[str]) -> str:
+    """A DuckDB list literal of file paths."""
+    return "[" + ", ".join("'" + p.replace("\\", "/") + "'" for p in paths) + "]"
+
+
+def load_raw(conn: duckdb.DuckDBPyConnection, states: list[str] | None = None, usps: list[str] | None = None):
+    """
+    Load the latest FCC and Overture files into the raw schema: every state
+    downloaded (or only `states` / `usps`), stacked into one table each, so
+    the globe shows all states at once and hexes on a state line join up.
+    """
+    folders = state_folders(latest_subdir(FCC_DIR), states)
+    address_dir = latest_subdir(ADDRESS_DIR)
+    address_files = sorted(
+        os.path.join(address_dir, f) for f in os.listdir(address_dir)
+        if f.startswith("addresses_") and f.endswith(".parquet")
+        and (not usps or f[len("addresses_"):-len(".parquet")].upper() in {u.upper() for u in usps})
+    )
+    if not address_files:
+        raise FileNotFoundError(f"No address files in {address_dir}; run ingestion/fetch_overture_addresses.py")
+    logger.info(f"Loading FCC states {[os.path.basename(f) for f in folders]}, "
+                f"addresses {[os.path.basename(f) for f in address_files]}")
 
     conn.execute(f"""
         CREATE OR REPLACE TABLE raw.fcc_served_unserved AS
-        SELECT * FROM read_csv('{fcc}/served_unserved.csv', all_varchar = true)
+        SELECT * FROM read_csv({sql_list([os.path.join(f, "served_unserved.csv") for f in folders])},
+                               all_varchar = true, union_by_name = true)
     """)
-    coverage = " UNION ALL ".join(
-        f"SELECT *, '{name}' AS provider FROM read_csv('{fcc}/coverage_{key}.csv', all_varchar = true)"
+    coverage = " UNION ALL BY NAME ".join(
+        f"SELECT *, '{name}' AS provider FROM read_csv({sql_list(files)}, all_varchar = true, union_by_name = true)"
         for key, name in PROVIDER_FILES.items()
-        if os.path.exists(os.path.join(fcc, f"coverage_{key}.csv"))
+        if (files := [p for f in folders if os.path.exists(p := os.path.join(f, f"coverage_{key}.csv"))])
     )
     conn.execute(f"CREATE OR REPLACE TABLE raw.fcc_coverage AS {coverage}")
-    conn.execute(f"CREATE OR REPLACE TABLE raw.addresses AS SELECT * FROM '{addresses}'")
+    conn.execute(f"CREATE OR REPLACE TABLE raw.addresses AS SELECT * FROM read_parquet({sql_list(address_files)}, union_by_name = true)")
     for table in ("fcc_served_unserved", "fcc_coverage", "addresses"):
         n = conn.execute(f"SELECT count(*) FROM raw.{table}").fetchone()[0]
         logger.success(f"raw.{table}: {n:,} rows")
@@ -321,7 +354,7 @@ def export_address_tiles(conn: duckdb.DuckDBPyConnection):
     # Units of one building (apartments, suites) share a point, so their dots
     # would sit exactly on top of each other. One feature per building and
     # spot instead, listing every unit; multi-unit buildings get a bigger dot.
-    rows = conn.execute(f"""
+    result = conn.execute(f"""
         WITH buildings AS (
             SELECT
                 h3_cell_to_parent(h3, {ADDRESS_TILE_RES})   AS tile,
@@ -371,7 +404,7 @@ def export_address_tiles(conn: duckdb.DuckDBPyConnection):
             addresses
         FROM buildings
         ORDER BY tile
-    """).fetchall()
+    """)
     index, current, lines = {}, None, []
 
     def flush():
@@ -380,18 +413,21 @@ def export_address_tiles(conn: duckdb.DuckDBPyConnection):
                 fh.writelines(lines)
             index[current] = len(lines)
 
-    total_addresses = 0
-    for tile, feature, addresses in rows:
-        if tile != current:
-            flush()
-            current, lines = tile, []
-        lines.append(f"{feature}\n")
-        total_addresses += addresses
+    # Streamed in batches: millions of features would not fit in memory at once.
+    total_addresses = buildings = 0
+    while batch := result.fetchmany(50_000):
+        for tile, feature, addresses in batch:
+            if tile != current:
+                flush()
+                current, lines = tile, []
+            lines.append(f"{feature}\n")
+            total_addresses += addresses
+        buildings += len(batch)
     flush()
     with open(os.path.join(tile_dir, "index.json"), "w", encoding="utf-8") as fh:
         json.dump({"resolution": ADDRESS_TILE_RES, "tiles": index}, fh)
     logger.success(
-        f"Exported {total_addresses:,} addresses as {len(rows):,} buildings in {len(index):,} tiles"
+        f"Exported {total_addresses:,} addresses as {buildings:,} buildings in {len(index):,} tiles"
         " -> data/output/globe/addresses/"
     )
 
@@ -416,10 +452,15 @@ def summary(conn: duckdb.DuckDBPyConnection):
     logger.success(f"\nAddresses by hex status:\n{df.to_string(index=False)}")
 
 
-def run_coverage_transforms(state_fips: str = "31", usps: str = "NE"):
+def run_coverage_transforms(states: list[str] | None = None, usps: list[str] | None = None):
     conn = duckdb.connect(DB_PATH)
+    # Stay well inside a 16 GB machine; DuckDB spills to disk past this.
+    conn.execute("SET memory_limit = '4GB'")
+    spill = os.path.abspath(os.path.join(BASE_DIR, "data", "staging", "duckdb_tmp"))
+    os.makedirs(spill, exist_ok=True)
+    conn.execute(f"SET temp_directory = '{spill.replace(os.sep, '/')}'")
     setup(conn)
-    load_raw(conn, state_fips, usps)
+    load_raw(conn, states, usps)
     run_models(conn)
     export_for_globe(conn)
     export_globe_layers(conn)
@@ -430,7 +471,7 @@ def run_coverage_transforms(state_fips: str = "31", usps: str = "NE"):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--state", default="31", help="state FIPS code")
-    parser.add_argument("--usps", default="NE", help="state postal code")
+    parser.add_argument("--state", nargs="*", help="state FIPS codes to load (default: every state downloaded)")
+    parser.add_argument("--usps", nargs="*", help="state postal codes for addresses (default: every state downloaded)")
     args = parser.parse_args()
     run_coverage_transforms(args.state, args.usps)

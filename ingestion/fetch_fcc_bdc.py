@@ -16,7 +16,7 @@ Files land in data/raw/fcc/<as_of_date>/<state_fips>/ (gitignored).
 
 Usage:
   python ingestion/fetch_fcc_bdc.py              # Nebraska, Spectrum + Cox
-  python ingestion/fetch_fcc_bdc.py --state 48   # Texas
+  python ingestion/fetch_fcc_bdc.py --state 04   # Arizona
 
 Author: Joey | Broadband Pipeline Portfolio Project
 """

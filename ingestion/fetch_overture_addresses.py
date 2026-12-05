@@ -15,7 +15,8 @@ Output: data/raw/overture/<release>/addresses_<state>.parquet (gitignored)
 
 Usage:
   python ingestion/fetch_overture_addresses.py             # Nebraska
-  python ingestion/fetch_overture_addresses.py --state 48  # Texas (add it to STATES first)
+  python ingestion/fetch_overture_addresses.py --state 04  # Arizona
+  (another state: add it to STATES first)
 
 Author: Joey | Broadband Pipeline Portfolio Project
 """
@@ -37,6 +38,7 @@ SOURCE = ("s3://overturemaps-us-west-2/release/{release}"
 # state FIPS -> (USPS code, bounding box lon_min, lat_min, lon_max, lat_max)
 # The bbox only speeds up the S3 scan; the USPS code does the real filtering.
 STATES = {
+    "04": ("AZ", (-114.82, 31.33, -109.04, 37.01)),
     "31": ("NE", (-104.06, 39.99, -95.30, 43.01)),
 }
 
