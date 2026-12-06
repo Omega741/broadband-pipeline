@@ -33,10 +33,8 @@ OUTPUT_PATH = os.path.join(BASE_DIR, "data", "output", "globe", "atlas_hub_dishe
 SHEET = "Inc Earth Stations-Alphabetical"
 HUB_SPAN_DEG = 0.003
 
-COMPANY_STYLE = {
-    "Spectrum": "#2f8cff",
-    "Cox": "#ff9f1a",
-}
+# Drawn as the layer's own blue dots; the card names the company.
+COMPANIES = ("Spectrum", "Cox")
 
 
 def company_of(applicant: str | None) -> str | None:
@@ -136,7 +134,6 @@ def site_feature(site: dict) -> dict:
             "antennas": antennas,
             "fcc_files": ", ".join(sorted(site["file_numbers"])),
             "source": "FCC Incumbent C-Band Earth Station List (DA 25-960, Nov 14 2025)",
-            "marker-color": COMPANY_STYLE[site["company"]],
             "marker-size": "medium",
         },
     }
@@ -148,7 +145,7 @@ def run_hub_dishes(path: str = LIST_PATH, out: str = OUTPUT_PATH) -> int:
     with open(out, "w", encoding="utf-8") as fh:
         for site in sorted(sites, key=lambda s: (s["company"], s["state"], s["city"])):
             fh.write(json.dumps(site_feature(site)) + "\n")
-    by_company = {c: sum(1 for s in sites if s["company"] == c) for c in COMPANY_STYLE}
+    by_company = {c: sum(1 for s in sites if s["company"] == c) for c in COMPANIES}
     logger.success(f"Exported {len(sites)} hub dish sites {by_company} -> {os.path.relpath(out)}")
     return len(sites)
 
