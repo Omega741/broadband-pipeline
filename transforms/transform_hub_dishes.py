@@ -33,8 +33,12 @@ OUTPUT_PATH = os.path.join(BASE_DIR, "data", "output", "globe", "atlas_hub_dishe
 SHEET = "Inc Earth Stations-Alphabetical"
 HUB_SPAN_DEG = 0.003
 
-# Drawn as the layer's own blue dots; the card names the company.
-COMPANIES = ("Spectrum", "Cox")
+# Each company's dots in its coverage layer's colour (atlas broadbandLayers.js).
+COMPANY_STYLE = {
+    "Spectrum": "#2f8cff",
+    "Cox": "#ff9f1a",
+}
+COMPANIES = tuple(COMPANY_STYLE)
 
 
 def company_of(applicant: str | None) -> str | None:
@@ -134,6 +138,7 @@ def site_feature(site: dict) -> dict:
             "antennas": antennas,
             "fcc_files": ", ".join(sorted(site["file_numbers"])),
             "source": "FCC Incumbent C-Band Earth Station List (DA 25-960, Nov 14 2025)",
+            "marker-color": COMPANY_STYLE[site["company"]],
             "marker-size": "medium",
         },
     }
